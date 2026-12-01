@@ -1,0 +1,236 @@
+# Release workflow (PHP SDK, Packagist). Generated from a shared template: only the env block
+# below differs between repositories. A Composer package is released by its git tag; Packagist
+# picks the tag up through its GitHub hook, or through the optional API call below.
+#
+# Optional repository-level secret/variable to notify Packagist instead of waiting for its hook:
+#   secret PACKAGIST_API_TOKEN, variable PACKAGIST_USERNAME.
+name: release
+
+on:
+  push:
+    tags: [ 'v[0-9]*' ]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to recover (select the same tag as workflow ref), for example v1.0.1'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG_PREFIX: 'v'
+  CHANGELOG_FILE: 'Changelog'
+  PHP_VERSION_FILE: 'VERSION'
+  PACKAGIST_NAME: 'volcengine/volc-sdk-php' # vendor/package as in composer.json
+
+jobs:
+  verify:
+    if: github.repository == 'volcengine/volc-sdk-php'
+    name: verify tag, version and package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Pin the tag commit
+        id: v
+        shell: bash
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          if ! [[ "$TAG" =~ ^${TAG_PREFIX}(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a tag of the form ${TAG_PREFIX}X.Y.Z"
+            exit 1
+          fi
+          sha="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          # Recovery, like a tag-push run, must start from the existing tag itself.
+          [[ "$GITHUB_REF" == "refs/tags/$TAG" && "$sha" == "$EVENT_SHA" ]]
+          git checkout --detach "$sha"
+          printf 'tag=%s\nversion=%s\nsha=%s\n' "$TAG" "${TAG#"$TAG_PREFIX"}" "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Code version must equal the tag
+        shell: bash
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          code="$(head -n 1 "$PHP_VERSION_FILE" | sed -nE 's/^v?([0-9][0-9.]*).*/\1/p')"
+          if [ "$code" != "$VERSION" ]; then
+            echo "::error::$PHP_VERSION_FILE says '$code' but the tag says '$VERSION'"; exit 1
+          fi
+
+      - name: Changelog has an entry for this version
+        if: env.CHANGELOG_FILE != ''
+        shell: bash
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          lines = Path(os.environ["CHANGELOG_FILE"]).read_text(encoding="utf-8").splitlines()
+          heading = re.compile(r"\d{4}-\d{2}-\d{2} Bumped to version " + re.escape(tag))
+          if not any(heading.fullmatch(line) for line in lines):
+              raise SystemExit("::error::Changelog is missing the exact release version")
+          PY
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.1'
+          tools: composer
+
+      - name: composer.json is valid and names the expected package
+        shell: bash
+        run: |
+          composer validate --no-check-lock --no-interaction
+          name="$(python3 -c 'import json; print(json.load(open("composer.json"))["name"])')"
+          [ "$name" = "$PACKAGIST_NAME" ] || { echo "::error::composer.json name is '$name', expected '$PACKAGIST_NAME'"; exit 1; }
+
+      - name: PHP syntax check
+        shell: bash
+        run: find src -type f -name '*.php' -print0 | xargs -0 -r -n1 php -l > /dev/null
+
+  github-release:
+    name: create GitHub Release
+    needs: verify
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'volcengine/volc-sdk-php'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - name: Extract release notes
+        shell: bash
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          changelog = os.environ["CHANGELOG_FILE"]
+          notes = []
+          collecting = False
+          heading = re.compile(r"\d{4}-\d{2}-\d{2} Bumped to version (v[0-9]+\.[0-9]+\.[0-9]+)")
+          if changelog:
+              for line in Path(changelog).read_text(encoding="utf-8").splitlines():
+                  match = heading.fullmatch(line)
+                  if match:
+                      if collecting:
+                          break
+                      collecting = match[1] == tag
+                  elif collecting:
+                      notes.append(line)
+          # A blank line directly below a historical heading is not the end of the entry.
+          output = "\n".join(notes).strip() or tag
+          (Path(os.environ["RUNNER_TEMP"]) / "release-notes.md").write_text(output + "\n", encoding="utf-8")
+          PY
+
+      - name: Create the GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          remote_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object | select(.type == "commit") | .sha')"
+          if [[ "$remote_sha" != "$RELEASE_SHA" ]]; then
+            echo "::error::GitHub tag does not point to the verified commit"
+            exit 1
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag
+          fi
+          release="$(gh release view "$TAG" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease')"
+          [[ "$release" == false ]]
+
+      - name: Tell Packagist about the new tag (optional)
+        shell: bash
+        env:
+          PACKAGIST_API_TOKEN: ${{ secrets.PACKAGIST_API_TOKEN }}
+          PACKAGIST_USERNAME: ${{ vars.PACKAGIST_USERNAME }}
+        run: |
+          if [ -z "$PACKAGIST_API_TOKEN" ] || [ -z "$PACKAGIST_USERNAME" ]; then
+            echo "PACKAGIST_API_TOKEN / PACKAGIST_USERNAME not configured; relying on Packagist's GitHub hook"; exit 0
+          fi
+          curl -fsS --max-time 30 -X POST \
+            -H "Authorization: Bearer $PACKAGIST_USERNAME:$PACKAGIST_API_TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d "{\"repository\":\"https://github.com/${GITHUB_REPOSITORY}\"}" \
+            https://packagist.org/api/update-package
+
+  verify-registry:
+    name: wait until Packagist serves this version
+    needs: [ verify, github-release ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Poll Packagist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          url="https://repo.packagist.org/p2/${PACKAGIST_NAME}.json"
+          for i in $(seq 1 30); do
+            if archive="$(curl -fsS -m 30 "$url" | python3 -c '
+          import json, os, sys
+
+          tag = os.environ["TAG"]
+          sha = os.environ["RELEASE_SHA"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          expected = f"https://api.github.com/repos/{repo}/zipball/{sha}"
+          payload = json.load(sys.stdin)
+          version = {}
+          for entry in payload["packages"][os.environ["PACKAGIST_NAME"]]:
+              # Composer 2 metadata can inherit fields from the preceding version.
+              if payload.get("minified") == "composer/2.0":
+                  for key, value in entry.items():
+                      if value == "__unset":
+                          version.pop(key, None)
+                      else:
+                          version[key] = value
+              else:
+                  version = entry
+              dist = version.get("dist") or {}
+              if (version.get("version") in (tag, tag.removeprefix("v"))
+                      and dist.get("reference") == sha and dist.get("type") == "zip"
+                      and dist.get("url", "").lower() == expected.lower()):
+                  print(dist["url"])
+                  sys.exit(0)
+          sys.exit(1)
+          ')"; then
+              # The URL was matched against this repository's GitHub API.
+              # curl does not forward Authorization to a different redirect host.
+              if curl -fsSIL -m 30 -H "Authorization: Bearer $GH_TOKEN" "$archive" >/dev/null; then
+                echo "available on Packagist: ${PACKAGIST_NAME} ${TAG} ($RELEASE_SHA)"; exit 0
+              fi
+            fi
+            echo "not yet available ($i/30), retrying in 30s"; sleep 30
+          done
+          echo "::error::${PACKAGIST_NAME} ${TAG} is not on Packagist after 15 minutes; check the Packagist GitHub hook"; exit 1
