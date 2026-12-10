@@ -350,12 +350,12 @@ class Vod extends V4Curl
         return base64_encode(json_encode($token));
     }
 	
-    public function getUploadVideoAuth(array $spaceNames = array(), string $keyPtn = '', UploadPolicy $uploadPolicy = null): array
+    public function getUploadVideoAuth(array $spaceNames = array(), string $keyPtn = '', ?UploadPolicy $uploadPolicy = null): array
     {
         return $this->getUploadVideoAuthWithExpiredTime(60 * 60, $spaceNames,$keyPtn,$uploadPolicy);
     }
 
-    public function getUploadVideoAuthWithExpiredTime(int $expire, array $spaceNames = array(), string $keyPtn = '', UploadPolicy $uploadPolicy = null): array
+    public function getUploadVideoAuthWithExpiredTime(int $expire, array $spaceNames = array(), string $keyPtn = '', ?UploadPolicy $uploadPolicy = null): array
     {
         $spaceRes = [];
         if (sizeof($spaceNames) != 0) {
